@@ -12,6 +12,8 @@ Use the live Android screen from [Oh My Pi](https://github.com/can1357/oh-my-pi)
    omp plugin install github:anatoli-tsinovoy/omp-phone
    ```
 
+To update an installed release after 0.2.0 is available, run `omp plugin upgrade omp-phone` in the same OMP environment. This upgrades the package from its recorded npm or Git source.
+
 For a local checkout, run `npm ci --ignore-scripts` in the repository, then `omp plugin link "$PWD"` and start a fresh OMP session. To try it without installing, run `omp --extension ./src/index.ts` from the checkout instead. This avoids relying on the Termux Bun package installer for dependency setup.
 
 ### Install the bridge CLI if it is missing
@@ -41,15 +43,39 @@ Include `$HOME/.local/bin` in `PATH` before starting OMP.
 
 While enabled, give OMP a specific task, e.g. “Open Android Settings and tell me the Android version without changing anything.” Leave the screen unlocked and untouched while OMP uses it. `/phone off` stops the plugin from issuing further phone calls; it does not toggle Android's service or undo a gesture already sent. New, switched, and branched sessions start off.
 
-- `phone_observe` returns the accessibility window, control labels and pixel bounds, and an optional PNG (on by default; `screenshot: false` for a tree-only read). If Android blocks screenshot capture, use the tree where possible.
-- `phone_action` takes a fresh, single-use `observationId` and performs one `tap`, `swipe`, `type`, `back`, `home`, or `recents`. Use native pixels for reported bounds or `space: "normalized"` with integer coordinates from 0 to 1000 per axis for a resized screenshot. Swipes use `x`, `y`, `toX`, `toY`; longer taps can long-press. `type` replaces the text of the focused input using Android accessibility; it is not keyboard emulation and does not submit. Text entry and system actions only target the default display.
-- Re-observe after every action. Android's gesture completion callback is not evidence that an app changed. Screen information is rechecked before dispatch; Android can still change the UI between that check and input. A failed or interrupted call may already have sent input, so inspect before deciding whether to try again.
+- `phone_observe` returns the accessibility window, control labels and pixel bounds, and an optional PNG (on by default; `screenshot: false` for a tree-only read). In Eval, the observation's `details` include the full structured accessibility data and geometry, not screenshot image bytes; use that structure instead of parsing JSON from the text rendering.
+- `phone_action` takes a fresh, single-use `observationId` and performs one `tap`, `swipe`, `type`, `back`, `home`, or `recents`. Use native pixels for reported bounds or `space: "normalized"` with integer coordinates from 0 to 1000 per axis for a resized screenshot. Swipes use `x`, `y`, `toX`, `toY`; longer taps can long-press. `type` replaces the text of the focused input using Android accessibility; it is not keyboard emulation and does not submit. Text entry and system actions only target the default display. Known optional gesture fields that do not apply to the selected action are ignored; for example, `home` ignores gesture coordinates.
+- Re-observe after every action. Android's gesture completion callback is not evidence that an app changed. Screen information is rechecked before dispatch; Android can still change the UI between that check and input. A failed or interrupted call may already have sent input, so inspect before deciding whether to try again. The staleness guard compares accessibility structure and display geometry, not screenshot pixels or custom-drawn visual changes.
+
+### Bounded accessibility tap sequences
+
+`phone_sequence` is a write tool that batches 1–16 labeled taps. It resolves each target against a fresh accessibility observation and checks that the starting package, display geometry, and screen-specific anchor remain valid. `anchor` is optional for a single step; for multiple steps it is required and must be exact visible text or a description that remains on the screen. Each step needs a `label` (exact visible text or description), a `resourceId`, or both; if both are provided, both must match. Matching is exact and case-sensitive.
+
+`intervalMs` sets the minimum spacing between taps (default `250`, range `0`–`2000` ms). The sequence uses a bounded settle wait; the interval is not a guarantee that a UI transition has finished. Optional `occurrence` selects a one-based match in top-to-bottom, then left-to-right order. Optional `within` is a native-pixel `{ left, top, right, bottom }` rectangle that limits matches to targets whose center is inside it.
+
+Example arguments for tapping four labeled controls on one screen:
+
+```json
+{
+  "observationId": "<fresh phone_observe observationId>",
+  "anchor": "Available options",
+  "intervalMs": 250,
+  "steps": [
+    { "label": "Option A" },
+    { "label": "Option B" },
+    { "label": "Option C" },
+    { "label": "Option D" }
+  ]
+}
+```
+
+The tool stops on an invalid or ambiguous target or a dispatch error, and returns `completed` and `total`; on stop, `stopped.step`, `stopped.reason`, and `stopped.dispatchUncertain` identify the stop. The completed count records Android gesture completions, not proof that the app changed. It never retries taps. Inspect the screen after a sequence before deciding what to do next; do not replay a stopped sequence or queue blind coordinates or scripts. For example, finish the four taps above, observe again, then decide whether a separate confirmation action is appropriate.
 
 This is foreground control of a real device. Accessibility data and screenshots can contain private information and may be sent to the active model provider or recorded in the OMP transcript. Avoid sensitive screens; `screenshot: false` prevents capture but does not anonymize the tree. `/phone on` is not permission for purchases, messages, account or security changes, or other consequential actions beyond the user's request. To revoke the service itself, disable **Termux:API** under Android **Settings → Accessibility**.
 
 ## Design and development
 
-[OMP's `/computer` implementation](https://github.com/can1357/oh-my-pi/blob/main/packages/coding-agent/src/slash-commands/builtin-modes.ts) activates a session-scoped desktop Eval prelude. Its [computer-use guidance](https://github.com/can1357/oh-my-pi/blob/main/docs/computer-use.md) favors accessibility context, the latest screenshot for coordinates, and fresh evidence after input. `omp-phone` follows that loop with SDK-registered read/write tools instead of a desktop prelude. The SDK package layout follows [omp-seance](https://github.com/anatoli-tsinovoy/omp-seance).
+[OMP's `/computer` implementation](https://github.com/can1357/oh-my-pi/blob/main/packages/coding-agent/src/slash-commands/builtin-modes.ts) activates a session-scoped desktop Eval prelude. Its [computer-use guidance](https://github.com/can1357/oh-my-pi/blob/main/docs/computer-use.md) favors accessibility context, the latest screenshot for coordinates, and fresh evidence after input. For desktop Eval work, `computer.run(fn, { timeout })` bounds an operation and `computer.wait(predicate)` synchronizes on observable state before the next action. `omp-phone` follows that loop with SDK-registered read/write tools instead of a desktop prelude. The SDK package layout follows [omp-seance](https://github.com/anatoli-tsinovoy/omp-seance).
 
 ```sh
 npm ci --ignore-scripts

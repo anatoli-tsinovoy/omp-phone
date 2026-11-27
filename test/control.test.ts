@@ -7,6 +7,31 @@ const makeXml = (packageName = 'com.example.app', label = 'Continue') => `<?xml 
     <node index="0" text="${label}" resource-id="com.example.app:id/continue" class="android.widget.Button" package="${packageName}" content-desc="" clickable="true" enabled="true" scrollable="false" bounds="[10,20][50,60]" />
   </node>
 </hierarchy>`;
+interface SequenceFixtureNode {
+  label: string;
+  bounds: [number, number, number, number];
+}
+
+function makeSequenceXml(
+  nodes: SequenceFixtureNode[],
+  packageName = 'com.example.app',
+  includeAnchor = true,
+): string {
+  const anchor = includeAnchor
+    ? `<node index="0" text="Ready" resource-id="${packageName}:id/anchor" class="android.widget.TextView" package="${packageName}" content-desc="" clickable="false" enabled="true" bounds="[1,1][9,9]" />`
+    : '';
+  const children = nodes.map((node, index) =>
+    `<node index="${index + 1}" text="${node.label}" resource-id="${packageName}:id/item${index}" class="android.widget.TextView" package="${packageName}" content-desc="" clickable="false" enabled="true" bounds="[${node.bounds[0]},${node.bounds[1]}][${node.bounds[2]},${node.bounds[3]}]" />`
+  ).join('\n');
+  return `<?xml version="1.0" encoding="UTF-8"?>
+<hierarchy rotation="0">
+  <node index="0" text="" resource-id="" class="android.widget.FrameLayout" package="${packageName}" content-desc="" clickable="false" enabled="true" bounds="[0,0][100,200]">
+    ${anchor}
+    ${children}
+  </node>
+</hierarchy>`;
+}
+
 
 const makeEditXml = (focused = true, enabled = true, password = false) => `<?xml version="1.0" encoding="UTF-8"?>
 <hierarchy rotation="0">
@@ -211,5 +236,161 @@ describe('PhoneControl', () => {
     await expect(control.act('session', { action: 'back', observationId: observation.observationId }))
       .rejects.toThrow('No current phone observation');
     expect(calls.taps).toHaveLength(0);
+  });
+});
+
+describe('PhoneControl.sequence', () => {
+  it('resolves a moving duplicate label by occurrence within a region', async () => {
+    const initial = [
+      { label: 'Card', bounds: [10, 20, 20, 30] as [number, number, number, number] },
+      { label: 'Card', bounds: [40, 20, 50, 30] as [number, number, number, number] },
+      { label: 'Card', bounds: [60, 20, 70, 30] as [number, number, number, number] },
+    ];
+    const moved = [
+      initial[0]!,
+      { label: 'Card', bounds: [42, 20, 52, 30] as [number, number, number, number] },
+      { label: 'Card', bounds: [62, 20, 72, 30] as [number, number, number, number] },
+    ];
+    const { bridge, calls } = makeBridge({
+      dump: (call) => makeSequenceXml(call <= 2 ? initial : moved),
+    });
+    const control = new PhoneControl(bridge);
+    const observation = await control.observe('session', { screenshot: false });
+
+    const result = await control.sequence('session', {
+      observationId: observation.observationId,
+      anchor: 'Ready',
+      steps: [{
+        label: 'Card',
+        occurrence: 2,
+        within: { left: 35, top: 10, right: 75, bottom: 40 },
+      }],
+    });
+
+    expect(result).toEqual({ completed: 1, total: 1 });
+    expect(calls.taps).toEqual([{ displayId: 0, x: 67, y: 25, durationMs: 50 }]);
+  });
+
+  it('stops after an anchor or package change without replaying prior steps', async () => {
+    const nodes = [
+      { label: 'Card', bounds: [10, 20, 20, 30] as [number, number, number, number] },
+      { label: 'Card', bounds: [40, 20, 50, 30] as [number, number, number, number] },
+    ];
+    for (const change of ['package', 'anchor'] as const) {
+      const { bridge, calls } = makeBridge({
+        dump: (call) => {
+          if (call < 4) return makeSequenceXml(nodes);
+          return change === 'package'
+            ? makeSequenceXml(nodes, 'com.other.app')
+            : makeSequenceXml(nodes, 'com.example.app', false);
+        },
+      });
+      const control = new PhoneControl(bridge);
+      const observation = await control.observe('session', { screenshot: false });
+
+      const result = await control.sequence('session', {
+        observationId: observation.observationId,
+        anchor: 'Ready',
+        intervalMs: 0,
+        steps: [{ label: 'Card', occurrence: 1 }, { label: 'Card', occurrence: 2 }],
+      });
+
+      expect(result).toMatchObject({
+        completed: 1,
+        total: 2,
+        stopped: { step: 2, dispatchUncertain: false },
+      });
+      expect(calls.taps).toHaveLength(1);
+    }
+  });
+
+  it('does not dispatch an ambiguous target', async () => {
+    const nodes = [
+      { label: 'Card', bounds: [10, 20, 20, 30] as [number, number, number, number] },
+      { label: 'Card', bounds: [40, 20, 50, 30] as [number, number, number, number] },
+    ];
+    const { bridge, calls } = makeBridge({ dump: () => makeSequenceXml(nodes) });
+    const control = new PhoneControl(bridge);
+    const observation = await control.observe('session', { screenshot: false });
+
+    const result = await control.sequence('session', {
+      observationId: observation.observationId,
+      intervalMs: 0,
+      steps: [{ label: 'Card' }],
+    });
+
+    expect(result).toMatchObject({
+      completed: 0,
+      total: 1,
+      stopped: { step: 1, dispatchUncertain: false, reason: 'The target is ambiguous.' },
+    });
+    expect(calls.taps).toHaveLength(0);
+  });
+
+  it('counts only completed tap callbacks and never retries a failed dispatch', async () => {
+    const { bridge, calls } = makeBridge({
+      dump: () => makeSequenceXml([{ label: 'Card', bounds: [10, 20, 20, 30] }]),
+      tap: async () => { throw new Error('tap failed'); },
+    });
+    const control = new PhoneControl(bridge);
+    const observation = await control.observe('session', { screenshot: false });
+
+    const result = await control.sequence('session', {
+      observationId: observation.observationId,
+      steps: [{ label: 'Card' }],
+    });
+
+    expect(result).toEqual({
+      completed: 0,
+      total: 1,
+      stopped: { step: 1, reason: 'tap failed', dispatchUncertain: true },
+    });
+    await expect(control.act('session', {
+      action: 'back',
+      observationId: observation.observationId,
+    })).rejects.toThrow('No current phone observation');
+    expect(calls.taps).toHaveLength(1);
+  });
+
+  it('validates every step before consuming the observation', async () => {
+    const { bridge, calls } = makeBridge({
+      dump: () => makeSequenceXml([{ label: 'Card', bounds: [10, 20, 20, 30] }]),
+    });
+    const control = new PhoneControl(bridge);
+    const observation = await control.observe('session', { screenshot: false });
+
+    await expect(control.sequence('session', {
+      observationId: observation.observationId,
+      anchor: 'Ready',
+      steps: [{ label: 'Card' }, { label: '' }],
+    })).rejects.toThrow('steps[1].label');
+    expect(calls.taps).toHaveLength(0);
+    await control.act('session', {
+      action: 'back',
+      observationId: observation.observationId,
+    });
+  });
+
+  it('keeps minimum interval spacing between tap callbacks', async () => {
+    const tapTimes: number[] = [];
+    const { bridge } = makeBridge({
+      dump: () => makeSequenceXml([
+        { label: 'Card', bounds: [10, 20, 20, 30] },
+        { label: 'Card', bounds: [40, 20, 50, 30] },
+      ]),
+      tap: async () => { tapTimes.push(Date.now()); },
+    });
+    const control = new PhoneControl(bridge);
+    const observation = await control.observe('session', { screenshot: false });
+
+    const result = await control.sequence('session', {
+      observationId: observation.observationId,
+      anchor: 'Ready',
+      intervalMs: 120,
+      steps: [{ label: 'Card', occurrence: 1 }, { label: 'Card', occurrence: 2 }],
+    });
+
+    expect(result).toEqual({ completed: 2, total: 2 });
+    expect(tapTimes[1]! - tapTimes[0]!).toBeGreaterThanOrEqual(120);
   });
 });

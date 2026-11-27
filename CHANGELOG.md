@@ -1,0 +1,9 @@
+# Changelog
+
+## 0.2.0
+
+- Add `phone_sequence` for bounded batches of 1–16 accessibility-targeted taps. Each step resolves against a fresh accessibility observation; the starting package, display geometry, and required anchor stay pinned. Targets can use exact visible text or description and/or a resource ID, with optional one-based occurrence selection and a native-pixel `within` rectangle that requires the target center to be inside it. `intervalMs` defaults to 250 ms and is limited to 0–2000 ms. The sequence stops on invalid or ambiguous targets or dispatch errors, and reports its completed count, stop step, and whether an outcome is uncertain. It does not retry taps.
+- Make phone tool schemas tolerant of known optional arguments that are irrelevant to the chosen action; those arguments are ignored rather than causing a schema rejection.
+- Expose the full structured accessibility observation through Eval tool details, without placing screenshot image bytes in those details.
+- Keep stale-observation refusals as a safety guard. A screen transition can still make a single action stale, and a dispatched action can still have an uncertain result; inspect the current screen before deciding what to do next.
+- OMP provider/WebSocket transport failures are separate from phone dispatch and are not changed by this release.

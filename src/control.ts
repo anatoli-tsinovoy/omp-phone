@@ -1,3 +1,4 @@
+import { setTimeout as delay } from 'node:timers/promises';
 import { PhoneBridge } from './bridge';
 import { parseObservation, type ObservedNode } from './observation';
 
@@ -50,6 +51,54 @@ export interface PhoneActionResult {
   outcome: 'gesture-completed' | 'dispatched-unverified';
 }
 
+export interface PhoneSequenceRegion {
+  left: number;
+  top: number;
+  right: number;
+  bottom: number;
+}
+
+export interface PhoneTapStep {
+  label?: string;
+  resourceId?: string;
+  occurrence?: number;
+  within?: PhoneSequenceRegion;
+}
+
+export interface PhoneSequence {
+  observationId: string;
+  anchor?: string;
+  intervalMs?: number;
+  steps: PhoneTapStep[];
+}
+
+export interface PhoneSequenceResult {
+  completed: number;
+  total: number;
+  stopped?: {
+    step: number;
+    reason: string;
+    dispatchUncertain: boolean;
+  };
+}
+
+interface SequenceTarget {
+  x: number;
+  y: number;
+  left: number;
+  top: number;
+}
+
+type TargetResolution =
+  | { kind: 'target'; target: SequenceTarget }
+  | { kind: 'missing' }
+  | { kind: 'ambiguous' };
+
+const SEQUENCE_MAX_STEPS = 16;
+const SEQUENCE_DEFAULT_INTERVAL_MS = 250;
+const SEQUENCE_MAX_INTERVAL_MS = 2000;
+const SEQUENCE_SETTLE_MS = 1500;
+const SEQUENCE_SAMPLE_INTERVAL_MS = 80;
 const OBSERVATION_TTL_MS = 90_000;
 const DEFAULT_DISPLAY_ID = 0;
 
@@ -59,6 +108,7 @@ interface SavedObservation {
   displayId: number;
   packageName: string;
   signature: string;
+  nodes: readonly ObservedNode[];
   width: number;
   height: number;
   displayWidth: number;
@@ -153,6 +203,7 @@ export class PhoneControl {
         displayId,
         packageName: parsed.packageName,
         signature: parsed.signature,
+        nodes: parsed.nodes,
         width: size.width,
         height: size.height,
         displayWidth: displaySize.width,
@@ -171,19 +222,7 @@ export class PhoneControl {
     request: PhoneAction,
     signal?: AbortSignal,
   ): Promise<PhoneActionResult> {
-    this.assertAvailable();
-    const current = this.latestObservation;
-    if (!current) throw new Error('No current phone observation; observe the screen before acting.');
-    if (current.createdAt + OBSERVATION_TTL_MS <= Date.now()) {
-      this.latestObservation = undefined;
-      throw new Error('The phone observation has expired; observe the screen again.');
-    }
-    if (current.sessionId !== sessionId) {
-      throw new Error('The phone observation belongs to a different session.');
-    }
-    if (request?.observationId !== current.observationId) {
-      throw new Error('The phone observation is stale; observe the screen again before acting.');
-    }
+    const current = this.getLatestObservation(sessionId, request?.observationId);
 
     const validated = validateAction(request, current);
     this.operationInProgress = true;
@@ -244,9 +283,106 @@ export class PhoneControl {
     }
   }
 
+  async sequence(
+    sessionId: string,
+    request: PhoneSequence,
+    signal?: AbortSignal,
+  ): Promise<PhoneSequenceResult> {
+    const current = this.getLatestObservation(sessionId, request?.observationId);
+    const intervalMs = validateSequence(request, current);
+    const { anchor, steps } = request;
+    if (anchor !== undefined && !hasVisibleSequenceLabel(current.nodes, anchor, current)) {
+      throw new Error('The sequence anchor must be visible in the original observation.');
+    }
+
+    this.operationInProgress = true;
+    this.latestObservation = undefined;
+    const revision = this.revision;
+    let completed = 0;
+    try {
+      for (const step of steps) {
+        let dispatchUncertain = false;
+        try {
+          if (completed && intervalMs) await delay(intervalMs, undefined, { signal });
+          const target = await this.resolveStableSequenceTarget(step, current, anchor, revision, signal);
+          this.ensureCurrent(revision, signal);
+          dispatchUncertain = true;
+          await this.bridge.tap(current.displayId, target.x, target.y, 50, signal);
+          completed++;
+        } catch (error) {
+          return stoppedSequence(completed, steps.length, completed + 1, error, dispatchUncertain);
+        }
+      }
+      return { completed, total: steps.length };
+    } finally {
+      this.operationInProgress = false;
+    }
+  }
+
+  private async resolveStableSequenceTarget(
+    step: PhoneTapStep,
+    observation: SavedObservation,
+    anchor: string | undefined,
+    revision: number,
+    signal?: AbortSignal,
+  ): Promise<SequenceTarget> {
+    const { displayId, displayWidth, displayHeight, packageName, signature } = observation;
+    const deadline = performance.now() + SEQUENCE_SETTLE_MS;
+    let previous: TargetResolution | undefined;
+    let reason = 'The target was not found.';
+    do {
+      this.ensureCurrent(revision, signal);
+      const size = validateSize(await this.bridge.displaySize(displayId, signal));
+      this.ensureCurrent(revision, signal);
+      if (size.width !== displayWidth || size.height !== displayHeight) {
+        throw new Error('The display geometry changed; observe the screen again before sequencing.');
+      }
+      const dump = await this.bridge.dump(displayId, signal);
+      this.ensureCurrent(revision, signal);
+      const parsed = parseObservation(dump);
+      if (parsed.packageName !== packageName) {
+        throw new Error('The foreground package changed; observe the screen again before sequencing.');
+      }
+      if (anchor === undefined ? parsed.signature !== signature : !hasVisibleSequenceLabel(parsed.nodes, anchor, observation)) {
+        throw new Error(anchor === undefined
+          ? 'The screen changed; observe the screen again before sequencing.'
+          : 'The sequence anchor is no longer visible.');
+      }
+      const target = resolveSequenceTarget(step, parsed.nodes, observation);
+      if (target.kind === 'target' && previous?.kind === 'target' &&
+          target.target.x === previous.target.x && target.target.y === previous.target.y) {
+        return target.target;
+      }
+      reason = target.kind === 'ambiguous'
+        ? 'The target is ambiguous.'
+        : target.kind === 'missing'
+          ? 'The target was not found.'
+          : 'The target did not settle.';
+      previous = target;
+      const remaining = deadline - performance.now();
+      if (remaining <= 0) break;
+      await delay(Math.min(SEQUENCE_SAMPLE_INTERVAL_MS, remaining), undefined, { signal });
+    } while (performance.now() < deadline);
+    throw new Error(reason);
+  }
   reset(): void {
     this.latestObservation = undefined;
     this.revision++;
+  }
+
+  private getLatestObservation(sessionId: string, observationId: string | undefined): SavedObservation {
+    this.assertAvailable();
+    const current = this.latestObservation;
+    if (!current) throw new Error('No current phone observation; observe the screen before acting.');
+    if (current.createdAt + OBSERVATION_TTL_MS <= Date.now()) {
+      this.latestObservation = undefined;
+      throw new Error('The phone observation has expired; observe the screen again.');
+    }
+    if (current.sessionId !== sessionId) throw new Error('The phone observation belongs to a different session.');
+    if (observationId !== current.observationId) {
+      throw new Error('The phone observation is stale; observe the screen again before acting.');
+    }
+    return current;
   }
 
   private beginObservation(): number {
@@ -271,6 +407,168 @@ export class PhoneControl {
       throw signal.reason ?? Object.assign(new Error('The operation was aborted.'), { name: 'AbortError' });
     }
   }
+}
+
+function validateSequence(request: PhoneSequence, observation: SavedObservation): number {
+  if (!Array.isArray(request.steps) || request.steps.length < 1 || request.steps.length > SEQUENCE_MAX_STEPS) {
+    throw new Error(`steps must contain 1–${SEQUENCE_MAX_STEPS} taps.`);
+  }
+  if (request.anchor !== undefined && !isSequenceLabel(request.anchor)) {
+    throw new Error('anchor must be a nonempty label of at most 256 characters.');
+  }
+  if (request.steps.length > 1 && request.anchor === undefined) {
+    throw new Error('Multi-step sequences require an anchor label.');
+  }
+  const intervalMs = request.intervalMs ?? SEQUENCE_DEFAULT_INTERVAL_MS;
+  if (!Number.isInteger(intervalMs) || intervalMs < 0 || intervalMs > SEQUENCE_MAX_INTERVAL_MS) {
+    throw new Error(`intervalMs must be an integer between 0 and ${SEQUENCE_MAX_INTERVAL_MS}.`);
+  }
+  for (let i = 0; i < request.steps.length; i++) {
+    const step = request.steps[i];
+    if (!step || (step.label === undefined && step.resourceId === undefined)) {
+      throw new Error(`steps[${i}] must specify label, resourceId, or both.`);
+    }
+    if (step.label !== undefined && !isSequenceLabel(step.label)) {
+      throw new Error(`steps[${i}].label must be a nonempty label of at most 256 characters.`);
+    }
+    if (step.resourceId !== undefined && !isSequenceLabel(step.resourceId)) {
+      throw new Error(`steps[${i}].resourceId must be a nonempty ID of at most 256 characters.`);
+    }
+    if (step.occurrence !== undefined && (!Number.isSafeInteger(step.occurrence) || step.occurrence < 1)) {
+      throw new Error(`steps[${i}].occurrence must be a positive one-based integer.`);
+    }
+    if (step.within !== undefined) {
+      const { left, top, right, bottom } = step.within;
+      if (!Number.isInteger(left) || !Number.isInteger(top) || !Number.isInteger(right) || !Number.isInteger(bottom) ||
+          left < 0 || top < 0 || right <= left || bottom <= top ||
+          right > observation.displayWidth || bottom > observation.displayHeight) {
+        throw new Error(`steps[${i}].within must be a valid rectangle within the observed display.`);
+      }
+    }
+  }
+  return intervalMs;
+}
+
+function isSequenceLabel(value: string): boolean {
+  return typeof value === 'string' && value.length > 0 && value.length <= 256;
+}
+
+function hasVisibleSequenceLabel(
+  nodes: readonly ObservedNode[],
+  label: string,
+  observation: SavedObservation,
+): boolean {
+  return nodes.some((node) =>
+    isUsableSequenceNode(node, observation) &&
+    (node.text === label || node.description === label)
+  );
+}
+
+function isUsableSequenceNode(node: ObservedNode, observation: SavedObservation): boolean {
+  const [left, top, right, bottom] = node.bounds;
+  return node.enabled &&
+    node.password !== true &&
+    Number.isInteger(left) &&
+    Number.isInteger(top) &&
+    Number.isInteger(right) &&
+    Number.isInteger(bottom) &&
+    left >= 0 &&
+    top >= 0 &&
+    right > left &&
+    bottom > top &&
+    right <= observation.displayWidth &&
+    bottom <= observation.displayHeight;
+}
+
+function resolveSequenceTarget(
+  step: PhoneTapStep,
+  nodes: ObservedNode[],
+  observation: SavedObservation,
+): TargetResolution {
+  const targetsByPoint = new Map<string, SequenceTarget>();
+  for (const node of nodes) {
+    if (!isUsableSequenceNode(node, observation)) continue;
+    if (
+      step.label !== undefined &&
+      node.text !== step.label &&
+      node.description !== step.label
+    ) {
+      continue;
+    }
+    if (step.resourceId !== undefined && node.resourceId !== step.resourceId) continue;
+
+    const [left, top, right, bottom] = node.bounds;
+    const centerX = (left + right) / 2;
+    const centerY = (top + bottom) / 2;
+    if (
+      step.within !== undefined &&
+      (
+        centerX < step.within.left ||
+        centerX > step.within.right ||
+        centerY < step.within.top ||
+        centerY > step.within.bottom
+      )
+    ) {
+      continue;
+    }
+    const target: SequenceTarget = {
+      x: Math.floor(centerX),
+      y: Math.floor(centerY),
+      left,
+      top,
+    };
+    const pointKey = `${target.x},${target.y}`;
+    const previous = targetsByPoint.get(pointKey);
+    if (!previous || compareSequenceTargets(target, previous) < 0) {
+      targetsByPoint.set(pointKey, target);
+    }
+  }
+
+  const targets = [...targetsByPoint.values()];
+  if (step.occurrence !== undefined) {
+    const target = targets.sort(compareSequenceTargets)[step.occurrence - 1];
+    return target ? { kind: 'target', target } : { kind: 'missing' };
+  }
+  if (targets.length === 0) return { kind: 'missing' };
+  return targets.length === 1
+    ? { kind: 'target', target: targets[0]! }
+    : { kind: 'ambiguous' };
+}
+
+function compareSequenceTargets(left: SequenceTarget, right: SequenceTarget): number {
+  return left.top - right.top ||
+    left.left - right.left ||
+    left.y - right.y ||
+    left.x - right.x;
+}
+
+function stoppedSequence(
+  completed: number,
+  total: number,
+  step: number,
+  error: unknown,
+  dispatchUncertain: boolean,
+): PhoneSequenceResult {
+  return {
+    completed,
+    total,
+    stopped: {
+      step,
+      reason: sanitizeSequenceReason(error),
+      dispatchUncertain,
+    },
+  };
+}
+
+function sanitizeSequenceReason(error: unknown): string {
+  const detail = error instanceof Error
+    ? error.message
+    : typeof error === 'string'
+    ? error
+    : 'The sequence stopped.';
+  const sanitized = detail.replace(/[\u0000-\u001f\u007f-\u009f]/g, ' ').replace(/\s+/g, ' ').trim();
+  if (!sanitized) return 'The sequence stopped.';
+  return sanitized.length > 512 ? `${sanitized.slice(0, 511)}…` : sanitized;
 }
 
 function validateAction(request: PhoneAction, observation: SavedObservation): ValidatedAction {
