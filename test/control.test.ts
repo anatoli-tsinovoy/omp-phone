@@ -271,6 +271,109 @@ describe('PhoneControl.sequence', () => {
     expect(calls.taps).toEqual([{ displayId: 0, x: 67, y: 25, durationMs: 50 }]);
   });
 
+  it('dispatches point steps in full screenshot coordinates in order', async () => {
+    const { bridge, calls } = makeBridge({ size: { width: 80, height: 160 } });
+    const control = new PhoneControl(bridge);
+    const observation = await control.observe('session');
+
+    const result = await control.sequence('session', {
+      observationId: observation.observationId,
+      anchor: 'Continue',
+      intervalMs: 0,
+      steps: [
+        { point: { x: 2, y: 3, space: 'pixels' } },
+        { point: { x: 99, y: 180 } },
+        { point: { x: 500, y: 250, space: 'normalized' } },
+        { point: { x: 1000, y: 1000, space: 'normalized' } },
+      ],
+    });
+
+    expect(result).toEqual({ completed: 4, total: 4 });
+    expect(calls.taps.map(({ x, y }) => [x, y])).toEqual([
+      [2, 3],
+      [99, 180],
+      [50, 50],
+      [99, 199],
+    ]);
+    expect(calls.displays).toHaveLength(5);
+    expect(calls.dumps).toBe(6);
+  });
+
+  it('prevalidates every point and rejects mixed point selectors before dispatch', async () => {
+    const { bridge, calls } = makeBridge();
+    const control = new PhoneControl(bridge);
+    const observation = await control.observe('session');
+
+    await expect(control.sequence('session', {
+      observationId: observation.observationId,
+      anchor: 'Continue',
+      steps: [
+        { point: { x: 1, y: 1 } },
+        { point: { x: 100, y: 1 } },
+      ],
+    })).rejects.toThrow('steps[1].point.x');
+    await expect(control.sequence('session', {
+      observationId: observation.observationId,
+      anchor: 'Continue',
+      steps: [
+        { point: { x: 1, y: 1 } },
+        { point: { x: 2, y: 2 }, label: 'Continue' },
+      ],
+    })).rejects.toThrow('cannot be combined');
+
+    expect(calls.taps).toHaveLength(0);
+    expect(calls.dumps).toBe(2);
+  });
+
+  it('rejects point sequences without an initial screenshot', async () => {
+    const { bridge, calls } = makeBridge();
+    const control = new PhoneControl(bridge);
+    const observation = await control.observe('session', { screenshot: false });
+
+    await expect(control.sequence('session', {
+      observationId: observation.observationId,
+      steps: [{ point: { x: 1, y: 1 } }],
+    })).rejects.toThrow('initial screenshot');
+
+    expect(calls.taps).toHaveLength(0);
+  });
+
+  it('stops point batches after foreground or AX signature changes despite a surviving anchor', async () => {
+    for (const change of ['foreground', 'signature'] as const) {
+      const original = makeSequenceXml([]);
+      const changed = change === 'foreground'
+        ? makeSequenceXml([], 'com.other.app')
+        : original.replace('class="android.widget.FrameLayout"', 'class="android.widget.LinearLayout"');
+      const { bridge, calls } = makeBridge({
+        dump: (call) => call === 4 ? changed : original,
+      });
+      const control = new PhoneControl(bridge);
+      const observation = await control.observe('session');
+
+      const result = await control.sequence('session', {
+        observationId: observation.observationId,
+        anchor: 'Ready',
+        intervalMs: 0,
+        steps: [
+          { point: { x: 10, y: 10 } },
+          { point: { x: 20, y: 20 } },
+        ],
+      });
+
+      expect(result).toMatchObject({
+        completed: 1,
+        total: 2,
+        stopped: { step: 2, dispatchUncertain: false },
+      });
+      expect(result.stopped?.reason).toContain(
+        change === 'foreground' ? 'foreground package changed' : 'screen changed',
+      );
+      expect(calls.taps).toHaveLength(1);
+    }
+  });
+
+ 
+
   it('confirms the next target even when its first bridge sample exceeds the old settling window', async () => {
     let firstTapCompleted = false;
     let clock = 0;

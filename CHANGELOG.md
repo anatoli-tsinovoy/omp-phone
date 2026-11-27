@@ -1,5 +1,8 @@
 # Changelog
 
+## 0.3.0
+- Add point targets to `phone_sequence`, with native screenshot-pixel or normalized coordinates, and allow point and accessibility-selector steps in the same sequence. Point steps require a successful PNG in the referenced observation, cannot include selector options, and recheck the original accessibility structure and display geometry before each gesture; screenshot pixels and visual-only layout are not compared. Validate all steps before dispatch; multi-step sequences still require an anchor and coordinate batches are for the same stable screen without scrolling or navigation.
+
 ## 0.2.1
 
 - Resolve a sequence target only after its chosen center matches across two successive fresh samples, with at most four samples per target. Each display-geometry and accessibility-tree bridge read is independently bounded; `intervalMs` remains the minimum spacing between taps and is unchanged by settling.

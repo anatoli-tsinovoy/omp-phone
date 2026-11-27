@@ -49,7 +49,9 @@ While enabled, give OMP a specific task, e.g. “Open Android Settings and tell 
 
 ### Bounded accessibility tap sequences
 
-`phone_sequence` is a write tool that batches 1–16 labeled taps. It resolves each target against a fresh accessibility observation and checks that the starting package, display geometry, and screen-specific anchor remain valid. `anchor` is optional for a single step; for multiple steps it is required and must be exact visible text or a description that remains on the screen. Each step needs a `label` (exact visible text or description), a `resourceId`, or both; if both are provided, both must match. Matching is exact and case-sensitive.
+`phone_sequence` is a write tool that batches 1–16 taps. Each step is either an accessibility selector or a point target, and the two kinds may be mixed in one list. A selector step needs a `label` (exact visible text or description), a `resourceId`, or both; if both are provided, both must match. Matching is exact and case-sensitive. A point step has the form `{ "point": { "x": ..., "y": ..., "space": ... } }` and cannot include selector options such as `label`, `resourceId`, `occurrence`, or `within`. `anchor` is optional for one step; for multiple steps it is required and must be exact visible text or a description that remains on the screen. The full list of steps is validated before any gesture is sent.
+
+Point steps require the supplied `observationId` to refer to an observation with a successful PNG. Use `x` and `y` from that screenshot in native screenshot pixels (omit `space`) or as integers from 0 to 1000 per axis (`space: "normalized"`). Before each point gesture, the original accessibility structure and display geometry are rechecked; screenshot pixels and visual-only layout are not compared. Use point steps only on the same stable screen, with no scrolling or navigation during the coordinate batch.
 
 `intervalMs` sets the minimum spacing between taps (default `250`, range `0`–`2000` ms). Resolving a target waits for its chosen center to match across two successive fresh samples, using at most four samples; each display-geometry and accessibility-tree bridge read is independently bounded. This settling process does not change the interval, which is not a guarantee that a UI transition has finished. Optional `occurrence` selects a one-based match in top-to-bottom, then left-to-right order. Optional `within` is a native-pixel `{ left, top, right, bottom }` rectangle. It may extend beyond the usable display area if it overlaps that area, but the chosen center must remain inside both the rectangle and usable area. Target bounds may overlap Android insets only if the center of the original, unclamped bounds remains in the usable area; coordinates are never clamped.
 
@@ -68,6 +70,19 @@ Example arguments for tapping four labeled controls on one screen:
   ]
 }
 ```
+Example of a mixed selector-and-point list on one stable screen:
+
+```json
+{
+  "observationId": "<fresh phone_observe observationId with successful PNG>",
+  "anchor": "Available options",
+  "steps": [
+    { "point": { "x": 540, "y": 760, "space": "normalized" } },
+    { "label": "Option A" }
+  ]
+}
+```
+
 
 The tool stops on an invalid or ambiguous target or a dispatch error, and returns `completed` and `total`; on stop, `stopped.step`, `stopped.reason`, and `stopped.dispatchUncertain` identify the stop. The completed count records Android gesture completions, not proof that the app changed. It never retries taps. Inspect the screen after a sequence before deciding what to do next; do not replay a stopped sequence or queue blind coordinates or scripts. For example, finish the four taps above, observe again, then decide whether a separate confirmation action is appropriate.
 

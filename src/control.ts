@@ -63,6 +63,7 @@ export interface PhoneTapStep {
   resourceId?: string;
   occurrence?: number;
   within?: PhoneSequenceRegion;
+  point?: { x: number; y: number; space?: 'pixels' | 'normalized' };
 }
 
 export interface PhoneSequence {
@@ -87,6 +88,15 @@ interface SequenceTarget {
   y: number;
   left: number;
   top: number;
+}
+interface SequencePoint {
+  x: number;
+  y: number;
+}
+
+interface ValidatedSequence {
+  intervalMs: number;
+  points: Array<SequencePoint | undefined>;
 }
 
 type TargetResolution =
@@ -290,7 +300,7 @@ export class PhoneControl {
     signal?: AbortSignal,
   ): Promise<PhoneSequenceResult> {
     const current = this.getLatestObservation(sessionId, request?.observationId);
-    const intervalMs = validateSequence(request, current);
+    const validated = validateSequence(request, current);
     const { anchor, steps } = request;
     if (anchor !== undefined && !hasVisibleSequenceLabel(current.nodes, anchor, current)) {
       throw new Error('The sequence anchor must be visible in the original observation.');
@@ -301,11 +311,21 @@ export class PhoneControl {
     const revision = this.revision;
     let completed = 0;
     try {
-      for (const step of steps) {
+      for (let index = 0; index < steps.length; index++) {
         let dispatchUncertain = false;
         try {
-          if (completed && intervalMs) await delay(intervalMs, undefined, { signal });
-          const target = await this.resolveStableSequenceTarget(step, current, anchor, revision, signal);
+          if (completed && validated.intervalMs) {
+            await delay(validated.intervalMs, undefined, { signal });
+          }
+          const step = steps[index]!;
+          const point = validated.points[index];
+          let target: SequenceTarget | SequencePoint;
+          if (point === undefined) {
+            target = await this.resolveStableSequenceTarget(step, current, anchor, revision, signal);
+          } else {
+            await this.verifyFreshSequenceSurface(current, anchor, revision, signal, true, true);
+            target = point;
+          }
           this.ensureCurrent(revision, signal);
           dispatchUncertain = true;
           await this.bridge.tap(current.displayId, target.x, target.y, 50, signal);
@@ -320,6 +340,45 @@ export class PhoneControl {
     }
   }
 
+  private async verifyFreshSequenceSurface(
+    observation: SavedObservation,
+    anchor: string | undefined,
+    revision: number,
+    signal: AbortSignal | undefined,
+    verifyGeometry: boolean,
+    verifySignature: boolean,
+  ): Promise<ObservedNode[]> {
+    const { displayId, displayWidth, displayHeight, packageName, signature } = observation;
+    this.ensureCurrent(revision, signal);
+    if (verifyGeometry) {
+      const size = validateSize(await readSequenceBridge(
+        (readSignal) => this.bridge.displaySize(displayId, readSignal),
+        signal,
+      ));
+      this.ensureCurrent(revision, signal);
+      if (size.width !== displayWidth || size.height !== displayHeight) {
+        throw new Error('The display geometry changed; observe the screen again before sequencing.');
+      }
+    }
+
+    const dump = await readSequenceBridge(
+      (readSignal) => this.bridge.dump(displayId, readSignal),
+      signal,
+    );
+    this.ensureCurrent(revision, signal);
+    const parsed = parseObservation(dump);
+    if (parsed.packageName !== packageName) {
+      throw new Error('The foreground package changed; observe the screen again before sequencing.');
+    }
+    if (verifySignature && parsed.signature !== signature) {
+      throw new Error('The screen changed; observe the screen again before sequencing.');
+    }
+    if (anchor !== undefined && !hasVisibleSequenceLabel(parsed.nodes, anchor, observation)) {
+      throw new Error('The sequence anchor is no longer visible.');
+    }
+    return parsed.nodes;
+  }
+
   private async resolveStableSequenceTarget(
     step: PhoneTapStep,
     observation: SavedObservation,
@@ -327,7 +386,6 @@ export class PhoneControl {
     revision: number,
     signal?: AbortSignal,
   ): Promise<SequenceTarget> {
-    const { displayId, displayWidth, displayHeight, packageName, signature } = observation;
     let previousTarget: SequenceTarget | undefined;
     let reason = 'The target was not found.';
     for (let sample = 0; sample < SEQUENCE_MAX_SAMPLES; sample++) {
@@ -342,32 +400,17 @@ export class PhoneControl {
           throw error;
         }
         this.ensureCurrent(revision, signal);
-        const size = validateSize(await readSequenceBridge(
-          (readSignal) => this.bridge.displaySize(displayId, readSignal),
-          signal,
-        ));
-        this.ensureCurrent(revision, signal);
-        if (size.width !== displayWidth || size.height !== displayHeight) {
-          throw new Error('The display geometry changed; observe the screen again before sequencing.');
-        }
       }
 
-      const dump = await readSequenceBridge(
-        (readSignal) => this.bridge.dump(displayId, readSignal),
+      const nodes = await this.verifyFreshSequenceSurface(
+        observation,
+        anchor,
+        revision,
         signal,
+        sample > 0,
+        anchor === undefined,
       );
-      this.ensureCurrent(revision, signal);
-      const parsed = parseObservation(dump);
-      if (parsed.packageName !== packageName) {
-        throw new Error('The foreground package changed; observe the screen again before sequencing.');
-      }
-      if (anchor === undefined ? parsed.signature !== signature : !hasVisibleSequenceLabel(parsed.nodes, anchor, observation)) {
-        throw new Error(anchor === undefined
-          ? 'The screen changed; observe the screen again before sequencing.'
-          : 'The sequence anchor is no longer visible.');
-      }
-
-      const target = resolveSequenceTarget(step, parsed.nodes, observation);
+      const target = resolveSequenceTarget(step, nodes, observation);
       if (target.kind === 'target') {
         if (
           previousTarget !== undefined &&
@@ -387,6 +430,7 @@ export class PhoneControl {
     }
     throw new Error(reason);
   }
+
   reset(): void {
     this.latestObservation = undefined;
     this.revision++;
@@ -472,7 +516,7 @@ async function readSequenceBridge<T>(
   }
 }
 
-function validateSequence(request: PhoneSequence, observation: SavedObservation): number {
+function validateSequence(request: PhoneSequence, observation: SavedObservation): ValidatedSequence {
   if (!Array.isArray(request.steps) || request.steps.length < 1 || request.steps.length > SEQUENCE_MAX_STEPS) {
     throw new Error(`steps must contain 1–${SEQUENCE_MAX_STEPS} taps.`);
   }
@@ -486,10 +530,55 @@ function validateSequence(request: PhoneSequence, observation: SavedObservation)
   if (!Number.isInteger(intervalMs) || intervalMs < 0 || intervalMs > SEQUENCE_MAX_INTERVAL_MS) {
     throw new Error(`intervalMs must be an integer between 0 and ${SEQUENCE_MAX_INTERVAL_MS}.`);
   }
+  const points: Array<SequencePoint | undefined> = [];
   for (let i = 0; i < request.steps.length; i++) {
     const step = request.steps[i];
-    if (!step || (step.label === undefined && step.resourceId === undefined)) {
-      throw new Error(`steps[${i}] must specify label, resourceId, or both.`);
+    if (!step || typeof step !== 'object') {
+      throw new Error(`steps[${i}] must specify label, resourceId, or a point.`);
+    }
+    if (Object.hasOwn(step, 'point')) {
+      if (
+        Object.hasOwn(step, 'label') ||
+        Object.hasOwn(step, 'resourceId') ||
+        Object.hasOwn(step, 'occurrence') ||
+        Object.hasOwn(step, 'within')
+      ) {
+        throw new Error(`steps[${i}].point cannot be combined with label, resourceId, occurrence, or within.`);
+      }
+      if (!observation.hasImage) {
+        throw new Error('Point-based sequence steps require an initial screenshot.');
+      }
+      const point = step.point;
+      if (!point || typeof point !== 'object') {
+        throw new Error(`steps[${i}].point must contain integer x and y coordinates.`);
+      }
+      const space = point.space === undefined ? 'pixels' : point.space;
+      if (space !== 'pixels' && space !== 'normalized') {
+        throw new Error(`steps[${i}].point.space must be 'pixels' or 'normalized'.`);
+      }
+      points.push({
+        x: mapGestureCoordinate(
+          point.x,
+          observation.width,
+          space,
+          observation.hasImage,
+          `steps[${i}].point.x`,
+          'the initial screenshot bounds',
+        ),
+        y: mapGestureCoordinate(
+          point.y,
+          observation.height,
+          space,
+          observation.hasImage,
+          `steps[${i}].point.y`,
+          'the initial screenshot bounds',
+        ),
+      });
+      continue;
+    }
+    points.push(undefined);
+    if (step.label === undefined && step.resourceId === undefined) {
+      throw new Error(`steps[${i}] must specify label, resourceId, or a point.`);
     }
     if (step.label !== undefined && !isSequenceLabel(step.label)) {
       throw new Error(`steps[${i}].label must be a nonempty label of at most 256 characters.`);
@@ -518,7 +607,31 @@ function validateSequence(request: PhoneSequence, observation: SavedObservation)
       }
     }
   }
-  return intervalMs;
+  return { intervalMs, points };
+}
+
+function mapGestureCoordinate(
+  point: number,
+  dimension: number,
+  space: GestureSpace,
+  hasImage: boolean,
+  axis: string,
+  boundsDescription: string,
+): number {
+  if (!Number.isInteger(point)) throw new Error(`${axis} must be an integer.`);
+  if (space === 'normalized') {
+    if (!hasImage) {
+      throw new Error('Normalized coordinates require an observation screenshot.');
+    }
+    if (point < 0 || point > 1000) {
+      throw new Error(`${axis} must be between 0 and 1000 for normalized coordinates.`);
+    }
+    return Math.round((point * (dimension - 1)) / 1000);
+  }
+  if (point < 0 || point >= dimension) {
+    throw new Error(`${axis} must be within ${boundsDescription}.`);
+  }
+  return point;
 }
 
 function isSequenceLabel(value: string): boolean {
@@ -692,21 +805,15 @@ function validateAction(request: PhoneAction, observation: SavedObservation): Va
       : [request.x, request.y, request.toX, request.toY];
     const axes = action === 'tap' ? ['x', 'y'] : ['x', 'y', 'toX', 'toY'];
     const points = inputPoints.map((point, index) => {
-      if (!Number.isInteger(point)) throw new Error(`${axes[index]} must be an integer.`);
       const dimension = index % 2 === 0 ? observation.width : observation.height;
-      if (space === 'normalized') {
-        if (!observation.hasImage) {
-          throw new Error('Normalized coordinates require an observation screenshot.');
-        }
-        if (point < 0 || point > 1000) {
-          throw new Error(`${axes[index]} must be between 0 and 1000 for normalized coordinates.`);
-        }
-        return Math.round((point * (dimension - 1)) / 1000);
-      }
-      if (point < 0 || point >= dimension) {
-        throw new Error(`${axes[index]} must be within the observed display bounds.`);
-      }
-      return point;
+      return mapGestureCoordinate(
+        point,
+        dimension,
+        space,
+        observation.hasImage,
+        axes[index]!,
+        'the observed display bounds',
+      );
     });
     return { action: request, durationMs, points };
   }
