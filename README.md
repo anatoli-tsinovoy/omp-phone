@@ -12,7 +12,7 @@ Use the live Android screen from [Oh My Pi](https://github.com/can1357/oh-my-pi)
    omp plugin install github:anatoli-tsinovoy/omp-phone
    ```
 
-To update an installed release after 0.2.0 is available, run `omp plugin upgrade omp-phone` in the same OMP environment. This upgrades the package from its recorded npm or Git source.
+To update an installed release after 0.2.1 is available, run `omp plugin upgrade omp-phone` in the same OMP environment. This upgrades the package from its recorded npm or Git source.
 
 For a local checkout, run `npm ci --ignore-scripts` in the repository, then `omp plugin link "$PWD"` and start a fresh OMP session. To try it without installing, run `omp --extension ./src/index.ts` from the checkout instead. This avoids relying on the Termux Bun package installer for dependency setup.
 
@@ -51,7 +51,7 @@ While enabled, give OMP a specific task, e.g. “Open Android Settings and tell 
 
 `phone_sequence` is a write tool that batches 1–16 labeled taps. It resolves each target against a fresh accessibility observation and checks that the starting package, display geometry, and screen-specific anchor remain valid. `anchor` is optional for a single step; for multiple steps it is required and must be exact visible text or a description that remains on the screen. Each step needs a `label` (exact visible text or description), a `resourceId`, or both; if both are provided, both must match. Matching is exact and case-sensitive.
 
-`intervalMs` sets the minimum spacing between taps (default `250`, range `0`–`2000` ms). The sequence uses a bounded settle wait; the interval is not a guarantee that a UI transition has finished. Optional `occurrence` selects a one-based match in top-to-bottom, then left-to-right order. Optional `within` is a native-pixel `{ left, top, right, bottom }` rectangle that limits matches to targets whose center is inside it.
+`intervalMs` sets the minimum spacing between taps (default `250`, range `0`–`2000` ms). Resolving a target waits for its chosen center to match across two successive fresh samples, using at most four samples; each display-geometry and accessibility-tree bridge read is independently bounded. This settling process does not change the interval, which is not a guarantee that a UI transition has finished. Optional `occurrence` selects a one-based match in top-to-bottom, then left-to-right order. Optional `within` is a native-pixel `{ left, top, right, bottom }` rectangle. It may extend beyond the usable display area if it overlaps that area, but the chosen center must remain inside both the rectangle and usable area. Target bounds may overlap Android insets only if the center of the original, unclamped bounds remains in the usable area; coordinates are never clamped.
 
 Example arguments for tapping four labeled controls on one screen:
 

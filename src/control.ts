@@ -97,8 +97,9 @@ type TargetResolution =
 const SEQUENCE_MAX_STEPS = 16;
 const SEQUENCE_DEFAULT_INTERVAL_MS = 250;
 const SEQUENCE_MAX_INTERVAL_MS = 2000;
-const SEQUENCE_SETTLE_MS = 1500;
+const SEQUENCE_MAX_SAMPLES = 4;
 const SEQUENCE_SAMPLE_INTERVAL_MS = 80;
+const SEQUENCE_BRIDGE_TIMEOUT_MS = 5000;
 const OBSERVATION_TTL_MS = 90_000;
 const DEFAULT_DISPLAY_ID = 0;
 
@@ -327,17 +328,34 @@ export class PhoneControl {
     signal?: AbortSignal,
   ): Promise<SequenceTarget> {
     const { displayId, displayWidth, displayHeight, packageName, signature } = observation;
-    const deadline = performance.now() + SEQUENCE_SETTLE_MS;
-    let previous: TargetResolution | undefined;
+    let previousTarget: SequenceTarget | undefined;
     let reason = 'The target was not found.';
-    do {
+    for (let sample = 0; sample < SEQUENCE_MAX_SAMPLES; sample++) {
       this.ensureCurrent(revision, signal);
-      const size = validateSize(await this.bridge.displaySize(displayId, signal));
-      this.ensureCurrent(revision, signal);
-      if (size.width !== displayWidth || size.height !== displayHeight) {
-        throw new Error('The display geometry changed; observe the screen again before sequencing.');
+      if (sample > 0) {
+        try {
+          await delay(SEQUENCE_SAMPLE_INTERVAL_MS, undefined, { signal });
+        } catch (error) {
+          if (signal?.aborted) {
+            throw signal.reason ?? Object.assign(new Error('The operation was aborted.'), { name: 'AbortError' });
+          }
+          throw error;
+        }
+        this.ensureCurrent(revision, signal);
+        const size = validateSize(await readSequenceBridge(
+          (readSignal) => this.bridge.displaySize(displayId, readSignal),
+          signal,
+        ));
+        this.ensureCurrent(revision, signal);
+        if (size.width !== displayWidth || size.height !== displayHeight) {
+          throw new Error('The display geometry changed; observe the screen again before sequencing.');
+        }
       }
-      const dump = await this.bridge.dump(displayId, signal);
+
+      const dump = await readSequenceBridge(
+        (readSignal) => this.bridge.dump(displayId, readSignal),
+        signal,
+      );
       this.ensureCurrent(revision, signal);
       const parsed = parseObservation(dump);
       if (parsed.packageName !== packageName) {
@@ -348,21 +366,25 @@ export class PhoneControl {
           ? 'The screen changed; observe the screen again before sequencing.'
           : 'The sequence anchor is no longer visible.');
       }
+
       const target = resolveSequenceTarget(step, parsed.nodes, observation);
-      if (target.kind === 'target' && previous?.kind === 'target' &&
-          target.target.x === previous.target.x && target.target.y === previous.target.y) {
-        return target.target;
+      if (target.kind === 'target') {
+        if (
+          previousTarget !== undefined &&
+          target.target.x === previousTarget.x &&
+          target.target.y === previousTarget.y
+        ) {
+          return target.target;
+        }
+        previousTarget = target.target;
+        reason = 'The target did not settle.';
+      } else {
+        previousTarget = undefined;
+        reason = target.kind === 'ambiguous'
+          ? 'The target is ambiguous.'
+          : 'The target was not found.';
       }
-      reason = target.kind === 'ambiguous'
-        ? 'The target is ambiguous.'
-        : target.kind === 'missing'
-          ? 'The target was not found.'
-          : 'The target did not settle.';
-      previous = target;
-      const remaining = deadline - performance.now();
-      if (remaining <= 0) break;
-      await delay(Math.min(SEQUENCE_SAMPLE_INTERVAL_MS, remaining), undefined, { signal });
-    } while (performance.now() < deadline);
+    }
     throw new Error(reason);
   }
   reset(): void {
@@ -409,6 +431,47 @@ export class PhoneControl {
   }
 }
 
+async function readSequenceBridge<T>(
+  read: (signal: AbortSignal) => Promise<T>,
+  callerSignal?: AbortSignal,
+): Promise<T> {
+  const timeoutController = new AbortController();
+  const timeout = setTimeout(() => timeoutController.abort(), SEQUENCE_BRIDGE_TIMEOUT_MS);
+  const signal = callerSignal
+    ? AbortSignal.any([callerSignal, timeoutController.signal])
+    : timeoutController.signal;
+  const { promise: aborted, reject } = Promise.withResolvers<never>();
+  let removeAbortListener = (): void => {};
+  const onAbort = (): void => {
+    if (callerSignal?.aborted) {
+      reject(callerSignal.reason ?? Object.assign(new Error('The operation was aborted.'), { name: 'AbortError' }));
+    } else {
+      reject(new Error('The accessibility bridge read timed out after 5 seconds.'));
+    }
+  };
+  if (signal.aborted) {
+    onAbort();
+  } else {
+    signal.addEventListener('abort', onAbort, { once: true });
+    removeAbortListener = () => signal.removeEventListener('abort', onAbort);
+  }
+
+  try {
+    return await Promise.race([Promise.resolve().then(() => read(signal)), aborted]);
+  } catch (error) {
+    if (callerSignal?.aborted) {
+      throw callerSignal.reason ?? Object.assign(new Error('The operation was aborted.'), { name: 'AbortError' });
+    }
+    if (timeoutController.signal.aborted) {
+      throw new Error('The accessibility bridge read timed out after 5 seconds.');
+    }
+    throw error;
+  } finally {
+    clearTimeout(timeout);
+    removeAbortListener();
+  }
+}
+
 function validateSequence(request: PhoneSequence, observation: SavedObservation): number {
   if (!Array.isArray(request.steps) || request.steps.length < 1 || request.steps.length > SEQUENCE_MAX_STEPS) {
     throw new Error(`steps must contain 1–${SEQUENCE_MAX_STEPS} taps.`);
@@ -439,10 +502,19 @@ function validateSequence(request: PhoneSequence, observation: SavedObservation)
     }
     if (step.within !== undefined) {
       const { left, top, right, bottom } = step.within;
-      if (!Number.isInteger(left) || !Number.isInteger(top) || !Number.isInteger(right) || !Number.isInteger(bottom) ||
-          left < 0 || top < 0 || right <= left || bottom <= top ||
-          right > observation.displayWidth || bottom > observation.displayHeight) {
-        throw new Error(`steps[${i}].within must be a valid rectangle within the observed display.`);
+      if (
+        !Number.isInteger(left) ||
+        !Number.isInteger(top) ||
+        !Number.isInteger(right) ||
+        !Number.isInteger(bottom) ||
+        right <= left ||
+        bottom <= top ||
+        left >= observation.displayWidth ||
+        top >= observation.displayHeight ||
+        right <= 0 ||
+        bottom <= 0
+      ) {
+        throw new Error(`steps[${i}].within must be a valid rectangle that overlaps the observed display.`);
       }
     }
   }
@@ -459,12 +531,12 @@ function hasVisibleSequenceLabel(
   observation: SavedObservation,
 ): boolean {
   return nodes.some((node) =>
-    isUsableSequenceNode(node, observation) &&
+    isAccessibleSequenceNode(node, observation) &&
     (node.text === label || node.description === label)
   );
 }
 
-function isUsableSequenceNode(node: ObservedNode, observation: SavedObservation): boolean {
+function isAccessibleSequenceNode(node: ObservedNode, observation: SavedObservation): boolean {
   const [left, top, right, bottom] = node.bounds;
   return node.enabled &&
     node.password !== true &&
@@ -472,12 +544,23 @@ function isUsableSequenceNode(node: ObservedNode, observation: SavedObservation)
     Number.isInteger(top) &&
     Number.isInteger(right) &&
     Number.isInteger(bottom) &&
-    left >= 0 &&
-    top >= 0 &&
     right > left &&
     bottom > top &&
-    right <= observation.displayWidth &&
-    bottom <= observation.displayHeight;
+    left < observation.displayWidth &&
+    top < observation.displayHeight &&
+    right > 0 &&
+    bottom > 0;
+}
+
+function isUsableSequenceNode(node: ObservedNode, observation: SavedObservation): boolean {
+  if (!isAccessibleSequenceNode(node, observation)) return false;
+  const [left, top, right, bottom] = node.bounds;
+  const centerX = (left + right) / 2;
+  const centerY = (top + bottom) / 2;
+  return centerX >= 0 &&
+    centerY >= 0 &&
+    centerX < observation.displayWidth &&
+    centerY < observation.displayHeight;
 }
 
 function resolveSequenceTarget(

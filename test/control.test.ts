@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'bun:test';
+import { describe, expect, it, spyOn } from 'bun:test';
 import { PhoneControl, type PhoneControlBridge } from '../src/control';
 
 const makeXml = (packageName = 'com.example.app', label = 'Continue') => `<?xml version="1.0" encoding="UTF-8"?>
@@ -269,6 +269,103 @@ describe('PhoneControl.sequence', () => {
 
     expect(result).toEqual({ completed: 1, total: 1 });
     expect(calls.taps).toEqual([{ displayId: 0, x: 67, y: 25, durationMs: 50 }]);
+  });
+
+  it('confirms the next target even when its first bridge sample exceeds the old settling window', async () => {
+    let firstTapCompleted = false;
+    let clock = 0;
+    const nodes: SequenceFixtureNode[] = [
+      { label: 'First', bounds: [10, 20, 20, 30] },
+      { label: 'Second', bounds: [40, 20, 50, 30] },
+    ];
+    const { bridge, calls } = makeBridge({
+      dump: () => {
+        if (!firstTapCompleted) return makeSequenceXml(nodes);
+        clock += 1600;
+        return makeSequenceXml([{ label: 'Second', bounds: [60, 40, 70, 50] }]);
+      },
+      tap: async () => { firstTapCompleted = true; },
+    });
+    const control = new PhoneControl(bridge);
+    const observation = await control.observe('session', { screenshot: false });
+
+    const monotonicClock = spyOn(performance, 'now').mockImplementation(() => clock);
+    try {
+      const result = await control.sequence('session', {
+        observationId: observation.observationId,
+        anchor: 'Ready',
+        intervalMs: 0,
+        steps: [{ label: 'First' }, { label: 'Second' }],
+      });
+      expect(result).toEqual({ completed: 2, total: 2 });
+      expect(calls.taps.map(({ x, y }) => [x, y])).toEqual([[15, 25], [65, 45]]);
+    } finally {
+      monotonicClock.mockRestore();
+    }
+  });
+
+  it('rejects a display resize between candidate and confirmation without dispatching', async () => {
+    const size = { width: 100, height: 200 };
+    const xml = makeSequenceXml([{ label: 'Setting', bounds: [10, 20, 30, 40] }]);
+    const { bridge, calls } = makeBridge({
+      size,
+      dump: (call) => {
+        if (call === 2) size.height = 190;
+        return xml;
+      },
+    });
+    const control = new PhoneControl(bridge);
+    const observation = await control.observe('session', { screenshot: false });
+
+    const result = await control.sequence('session', {
+      observationId: observation.observationId,
+      steps: [{ label: 'Setting' }],
+    });
+
+    expect(result).toMatchObject({
+      completed: 0,
+      stopped: { step: 1, reason: expect.stringContaining('display geometry changed'), dispatchUncertain: false },
+    });
+    expect(calls.taps).toHaveLength(0);
+  });
+
+  it('taps an inset-overlapping label only if its unmodified center is inside the display', async () => {
+    const { bridge, calls } = makeBridge({
+      dump: () => makeSequenceXml([
+        { label: 'Setting', bounds: [10, 186, 30, 208] },
+        { label: 'Setting', bounds: [35, 195, 55, 215] },
+      ]),
+    });
+    const control = new PhoneControl(bridge);
+    const observation = await control.observe('session', { screenshot: false });
+
+    const result = await control.sequence('session', {
+      observationId: observation.observationId,
+      steps: [{ label: 'Setting', within: { left: 0, top: 180, right: 100, bottom: 220 } }],
+    });
+
+    expect(result).toEqual({ completed: 1, total: 1 });
+    expect(calls.taps).toEqual([{ displayId: 0, x: 20, y: 197, durationMs: 50 }]);
+  });
+
+  it('stops before sending input if no two fresh samples agree on the tap center', async () => {
+    const { bridge, calls } = makeBridge({
+      dump: (call) => makeSequenceXml([{ label: 'Moving', bounds: [call, 20, call + 10, 40] }]),
+    });
+    const control = new PhoneControl(bridge);
+    const observation = await control.observe('session', { screenshot: false });
+
+    const result = await control.sequence('session', {
+      observationId: observation.observationId,
+      anchor: 'Ready',
+      steps: [{ label: 'Moving' }],
+    });
+
+    expect(result).toEqual({
+      completed: 0, total: 1,
+      stopped: { step: 1, reason: 'The target did not settle.', dispatchUncertain: false },
+    });
+    expect(calls.taps).toHaveLength(0);
   });
 
   it('stops after an anchor or package change without replaying prior steps', async () => {
