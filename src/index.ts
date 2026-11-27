@@ -124,7 +124,7 @@ const phone: ExtensionFactory = api => {
 	const sequence = z.object({
 		observationId: z.string().min(1).describe("Fresh ID from phone_observe; single-use."),
 		anchor: z.string().min(1).max(256).optional().describe("Exact text or description that must remain visible before every tap. Required for multiple steps; choose a stable, screen-specific label."),
-		intervalMs: z.number().int().min(0).max(2000).optional().describe("Minimum pause between taps; default 250 ms. A target may take longer to settle."),
+		intervalMs: z.number().int().min(0).max(2000).optional().describe("Minimum pause after each tap before rechecking the screen. Omit for steady layouts like keyboards (60 ms). Choose a longer pause, e.g. 200–500 ms, if the same screen needs time for an animation or to accept the next tap. If the screen or layout may change, stop the batch and observe instead."),
 		steps: z.array(tapStep).min(1).max(16).describe("Ordered taps; each step is either a point from the screenshot or an accessibility selector using label, resourceId, or both."),
 	}).strict();
 	const sequenceTool: ToolDefinition<typeof sequence> = {

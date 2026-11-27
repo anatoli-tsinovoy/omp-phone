@@ -1,6 +1,6 @@
 {
   "name": "omp-phone",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "description": "Opt-in Android phone control for Oh My Pi on Termux",
   "license": "MIT",
   "repository": {

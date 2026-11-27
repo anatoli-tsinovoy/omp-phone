@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.3.1
+
+- Reduce `phone_sequence`'s default `intervalMs` to 60 ms while preserving the 0–2000 ms range. The interval remains minimum spacing, not a guarantee that UI reactions have completed; per-step target verification and independently bounded Android bridge reads add latency beyond it. Keep the default for stable keyboard/static controls; use about 200–500 ms only when a known same-screen animation or debounce needs longer. Split and observe before continuing across screen/layout changes, and observe before deciding what to do after an uncertain action.
+
 ## 0.3.0
 - Add point targets to `phone_sequence`, with native screenshot-pixel or normalized coordinates, and allow point and accessibility-selector steps in the same sequence. Point steps require a successful PNG in the referenced observation, cannot include selector options, and recheck the original accessibility structure and display geometry before each gesture; screenshot pixels and visual-only layout are not compared. Validate all steps before dispatch; multi-step sequences still require an anchor and coordinate batches are for the same stable screen without scrolling or navigation.
 
